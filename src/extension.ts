@@ -116,7 +116,10 @@ export function activate(context: vscode.ExtensionContext): void {
     registerTrackVariableCommand(context),
     registerUntrackVariableCommand(context),
     registerShowVariableTimelineCommand(context),
-    registerAskAiCommand(context)
+    registerAskAiCommand(context),
+    vscode.commands.registerCommand('devxray.openDashboard', async () => {
+      await vscode.commands.executeCommand('devxray.sidebarView.focus');
+    })
   );
 
   // Tree Views
@@ -124,6 +127,8 @@ export function activate(context: vscode.ExtensionContext): void {
   const deadCodeTreeProvider = new DeadCodeTreeProvider();
   const dependencyTreeProvider = new DependencyTreeProvider();
   const variableTreeProvider = new VariableTreeProvider();
+
+  Registry.register(DependencyTreeProvider, dependencyTreeProvider);
   
   context.subscriptions.push(
     vscode.window.registerTreeDataProvider('devxray.codebaseTree', codebaseTreeProvider),

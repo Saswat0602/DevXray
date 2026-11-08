@@ -101,6 +101,12 @@
         "title": "Ask AI",
         "category": "DevXray",
         "icon": "$(sparkle)"
+      },
+      {
+        "command": "devxray.showVariableTimeline",
+        "title": "Show Variable Timeline",
+        "category": "DevXray",
+        "icon": "$(history)"
       }
     ],
     "viewsContainers": {
