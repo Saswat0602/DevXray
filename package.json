@@ -107,6 +107,12 @@
         "title": "Show Variable Timeline",
         "category": "DevXray",
         "icon": "$(history)"
+      },
+      {
+        "command": "devxray.setApiKey",
+        "title": "Set AI API Key",
+        "category": "DevXray",
+        "icon": "$(key)"
       }
     ],
     "viewsContainers": {
@@ -327,7 +333,7 @@
         "devxray.ai.apiKey": {
           "type": "string",
           "default": "",
-          "description": "Your OpenRouter API Key (if using openrouter)."
+          "description": "Deprecated: use the 'DevXray: Set AI API Key' command to store your OpenRouter key securely in VS Code SecretStorage."
         },
         "devxray.ai.localEndpoint": {
           "type": "string",

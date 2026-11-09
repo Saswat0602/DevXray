@@ -37,6 +37,7 @@ import { VariableTreeProvider } from './providers/VariableTreeProvider';
 import { PerformanceCodeLensProvider } from './providers/PerformanceCodeLensProvider';
 import { PerformanceDiagnostics } from './providers/PerformanceDiagnostics';
 import { FileWatcherService } from './services/FileWatcherService';
+import { LlmService } from './analyzer/ai/LlmService';
 
 // ── Extension lifecycle ──────────────────────────────────────────────────────
 
@@ -59,6 +60,7 @@ export function activate(context: vscode.ExtensionContext): void {
   });
 
   // ── 2. Instantiate core services & providers ────────────────────────────
+  LlmService.initializeSecrets(context.secrets);
   const graphStore = new GraphStore();
   const npmService = new NpmRegistryService();
   const variableTracker = new VariableTracker();
@@ -119,6 +121,23 @@ export function activate(context: vscode.ExtensionContext): void {
     registerAskAiCommand(context),
     vscode.commands.registerCommand('devxray.openDashboard', async () => {
       await vscode.commands.executeCommand('devxray.sidebarView.focus');
+    }),
+    vscode.commands.registerCommand('devxray.setApiKey', async () => {
+      const apiKey = await vscode.window.showInputBox({
+        prompt: 'Enter your OpenRouter API key (stored securely in VS Code SecretStorage)',
+        password: true,
+        ignoreFocusOut: true,
+      });
+      if (apiKey === undefined) {
+        return;
+      }
+      const trimmed = apiKey.trim();
+      if (!trimmed) {
+        void vscode.window.showWarningMessage('DevXray: API key was empty and not saved.');
+        return;
+      }
+      await LlmService.storeApiKey(trimmed);
+      void vscode.window.showInformationMessage('DevXray: AI API key saved securely.');
     })
   );
 
