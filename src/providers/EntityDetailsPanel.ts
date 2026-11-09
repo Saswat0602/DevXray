@@ -8,6 +8,7 @@ import { EntityDetailsData, EntityEdgeDetails } from '../core/types/EntityDetail
 import { DependencyEdge } from '../core/types/Dependency';
 import { Registry } from '../core/registry';
 import { GraphStore } from '../core/graphStore';
+import { buildWebviewCsp, createNonce, escapeHtml } from './webviewSecurity';
 
 export class EntityDetailsPanel {
   public static currentPanel: EntityDetailsPanel | undefined;
@@ -126,57 +127,57 @@ export class EntityDetailsPanel {
   }
 
   private _getHtmlForWebview(webview: vscode.Webview, data: EntityDetailsData): string {
-    const csp = webview.cspSource;
-    
-    // We will use standard VS Code theme variables
-    
-    // Helper to generate the list items
-    const generateList = (edges: import('../core/types/EntityDetailsData').EntityEdgeDetails[], title: string, emptyMsg: string): string => {
+    const nonce = createNonce();
+    const csp = buildWebviewCsp(webview.cspSource, nonce);
+
+    const generateList = (edges: EntityEdgeDetails[], title: string, emptyMsg: string): string => {
       if (edges.length === 0) {
         return `
           <div class="section">
-            <div class="section-title">${title} (0)</div>
-            <div class="empty-state">${emptyMsg}</div>
+            <div class="section-title">${escapeHtml(title)} (0)</div>
+            <div class="empty-state">${escapeHtml(emptyMsg)}</div>
           </div>
         `;
       }
-      
+
       let html = `
         <div class="section">
-          <div class="section-title">${title} (${edges.length})</div>
+          <div class="section-title">${escapeHtml(title)} (${edges.length})</div>
           <div class="list">
       `;
-      
+
       for (const item of edges) {
         const edge = item.edge;
         const target = item.targetEntity;
-        const kindBadge = `<span class="badge badge-${edge.kind}">${edge.kind}</span>`;
-        
+        const safeKind = escapeHtml(edge.kind);
+        const kindBadge = `<span class="badge badge-${safeKind}">${safeKind}</span>`;
+
         let label = target ? target.name : edge.to;
         if (target && target.kind === 'file') {
           label = target.name;
         } else if (target) {
           label = `${target.name} (${target.kind})`;
         }
-        
+
         const clickable = target && target.kind !== 'export' && !target.id.startsWith('pkg::');
-        
+        const fileName = edge.filePath.split(/[/\\]/).pop() ?? edge.filePath;
+
         html += `
           <div class="list-item">
             <div class="item-header">
-              <span class="item-name">${label}</span>
+              <span class="item-name">${escapeHtml(label)}</span>
               ${kindBadge}
             </div>
-            <div class="item-location" onclick="openFile('${edge.filePath.replace(/\\/g, '\\\\')}', ${edge.line})">
-              ${edge.filePath.split(/[/\\]/).pop()}:${edge.line}
+            <div class="item-location" data-action="open-file" data-file-path="${escapeHtml(edge.filePath)}" data-line="${edge.line}">
+              ${escapeHtml(fileName)}:${edge.line}
             </div>
             ${clickable ? `
-              <button class="btn" onclick="showDetails('${target.id}')">Inspect</button>
+              <button class="btn" data-action="show-details" data-entity-id="${escapeHtml(target.id)}">Inspect</button>
             ` : ''}
           </div>
         `;
       }
-      
+
       html += `
           </div>
         </div>
@@ -184,13 +185,15 @@ export class EntityDetailsPanel {
       return html;
     };
 
+    const targetFileName = data.targetEntity.filePath.split(/[/\\]/).pop() ?? data.targetEntity.filePath;
+
     return /* html */ `
 <!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${csp} 'unsafe-inline'; script-src 'unsafe-inline';">
+  <meta http-equiv="Content-Security-Policy" content="${csp}">
   <title>Entity Details</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -304,11 +307,11 @@ export class EntityDetailsPanel {
 <body>
 
   <div class="header">
-    <div class="entity-name">${data.targetEntity.name}</div>
+    <div class="entity-name">${escapeHtml(data.targetEntity.name)}</div>
     <div class="entity-meta">
-      <span class="badge">${data.targetEntity.kind}</span>
-      <span class="location" style="cursor:pointer; color:var(--vscode-textLink-foreground);" onclick="openFile('${data.targetEntity.filePath.replace(/\\/g, '\\\\')}', ${data.targetEntity.startLine})">
-        ${data.targetEntity.filePath.split(/[/\\]/).pop()} : ${data.targetEntity.startLine}
+      <span class="badge">${escapeHtml(data.targetEntity.kind)}</span>
+      <span class="location" style="cursor:pointer; color:var(--vscode-textLink-foreground);" data-action="open-file" data-file-path="${escapeHtml(data.targetEntity.filePath)}" data-line="${data.targetEntity.startLine}">
+        ${escapeHtml(targetFileName)} : ${data.targetEntity.startLine}
       </span>
     </div>
   </div>
@@ -318,16 +321,29 @@ export class EntityDetailsPanel {
     ${generateList(data.outboundEdges, 'Outbound Dependencies (Callees)', 'No outbound dependencies found.')}
   </div>
 
-  <script>
+  <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
-    
-    function openFile(filePath, line) {
-      vscode.postMessage({ type: 'OPEN_FILE', filePath, line });
-    }
-    
-    function showDetails(entityId) {
-      vscode.postMessage({ type: 'SHOW_DETAILS', entityId });
-    }
+
+    document.addEventListener('click', (event) => {
+      const target = event.target instanceof Element ? event.target.closest('[data-action]') : null;
+      if (!target) {
+        return;
+      }
+
+      const action = target.getAttribute('data-action');
+      if (action === 'open-file') {
+        const filePath = target.getAttribute('data-file-path');
+        const line = Number(target.getAttribute('data-line'));
+        if (filePath && Number.isFinite(line)) {
+          vscode.postMessage({ type: 'OPEN_FILE', filePath, line });
+        }
+      } else if (action === 'show-details') {
+        const entityId = target.getAttribute('data-entity-id');
+        if (entityId) {
+          vscode.postMessage({ type: 'SHOW_DETAILS', entityId });
+        }
+      }
+    });
   </script>
 </body>
 </html>

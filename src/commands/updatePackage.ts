@@ -1,12 +1,19 @@
 // src/commands/updatePackage.ts
 // ─────────────────────────────────────────────────────────────────────────────
 // Command handler: devxray.updatePackage
-// Opens a terminal and runs `npm install <package>@latest`.
+// Validates the package name and runs `npm install <package>@latest`.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import * as vscode from 'vscode';
 import { Logger } from '../core/logger';
 import { DependencyPackageNode } from '../providers/DependencyTreeProvider';
+
+const VALID_NPM_PACKAGE_NAME =
+  /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
+
+function isValidPackageName(name: string): boolean {
+  return name.length > 0 && name.length <= 214 && !name.startsWith('-') && VALID_NPM_PACKAGE_NAME.test(name);
+}
 
 export function registerUpdatePackageCommand(context: vscode.ExtensionContext): vscode.Disposable {
   void context;
@@ -26,17 +33,23 @@ export function registerUpdatePackageCommand(context: vscode.ExtensionContext): 
         return;
       }
 
+      if (!isValidPackageName(packageName)) {
+        Logger.warn('updatePackage', `Rejected unsafe package name: ${packageName}`);
+        void vscode.window.showErrorMessage(`DevXray: Refused to update invalid package name "${packageName}".`);
+        return;
+      }
+
       Logger.info('updatePackage', `Updating ${packageName} to @latest`);
 
       const terminalName = 'DevXray: Update Package';
-      let terminal = vscode.window.terminals.find(t => t.name === terminalName);
-      
+      let terminal = vscode.window.terminals.find((t) => t.name === terminalName);
+
       if (!terminal) {
         terminal = vscode.window.createTerminal(terminalName);
       }
 
       terminal.show();
-      terminal.sendText(`npm install ${packageName}@latest`);
+      terminal.sendText(`npm install "${packageName}@latest"`);
     }
   );
 }
