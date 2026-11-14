@@ -21,11 +21,10 @@ export class DependencyGraphBuilder {
     const entities = new Map<string, CodeEntity>();
     const edges: DependencyEdge[] = [];
 
-    // Lookup caches
     const fileByPath = new Map<string, CodeEntity>();
-    const entitiesByFile = new Map<string, Map<string, CodeEntity>>();
+    const entitiesByFile = new Map<string, Map<string, CodeEntity[]>>();
     const exportsByFile = new Map<string, Map<string, CodeEntity>>();
-    const filesWithoutExt = new Map<string, string>(); // '/abs/path/to/foo' -> '/abs/path/to/foo.ts'
+    const filesWithoutExt = new Map<string, string>();
 
     // ── 1. Populate all entities into lookup tables ──────────────────────────
     for (const res of indexResults) {
@@ -33,20 +32,31 @@ export class DependencyGraphBuilder {
       fileByPath.set(normPath, res.fileEntity);
       entities.set(res.fileEntity.id, res.fileEntity);
 
-      // Index path without extension for fast import resolution
       const ext = path.extname(normPath);
       const basePath = normPath.slice(0, normPath.length - ext.length);
       filesWithoutExt.set(basePath, normPath);
 
-      const fileEntMap = new Map<string, CodeEntity>();
+      const fileEntMap = new Map<string, CodeEntity[]>();
       const fileExportMap = new Map<string, CodeEntity>();
 
       for (const entity of res.entities) {
         entities.set(entity.id, entity);
-        fileEntMap.set(entity.name, entity);
+        const existing = fileEntMap.get(entity.name);
+        if (existing) {
+          existing.push(entity);
+        } else {
+          fileEntMap.set(entity.name, [entity]);
+        }
 
         if (entity.isExported) {
           fileExportMap.set(entity.name, entity);
+        }
+      }
+
+      if (res.defaultExportName) {
+        const defaultTarget = fileEntMap.get(res.defaultExportName)?.[0];
+        if (defaultTarget) {
+          fileExportMap.set('default', defaultTarget);
         }
       }
 
@@ -58,60 +68,54 @@ export class DependencyGraphBuilder {
     for (const res of indexResults) {
       const currentFilePath = this._normalizePath(res.filePath);
       const currentFileEntity = res.fileEntity;
-
-      // Map imported localName -> target CodeEntity
       const resolvedImports = new Map<string, CodeEntity>();
 
-      // ── Process Imports ──
       for (const imp of res.imports) {
         const isRelative = imp.moduleSpecifier.startsWith('.') || imp.moduleSpecifier.startsWith('/');
+        const isAliasCandidate = imp.moduleSpecifier.startsWith('@/') || imp.moduleSpecifier.startsWith('~/');
 
-        if (isRelative) {
-          const resolvedPath = this._resolveModulePath(
-            path.dirname(currentFilePath),
-            imp.moduleSpecifier,
-            filesWithoutExt,
-            fileByPath,
-          );
+        const resolvedPath =
+          isRelative || isAliasCandidate
+            ? this._resolveModulePath(
+                path.dirname(currentFilePath),
+                imp.moduleSpecifier,
+                filesWithoutExt,
+                fileByPath,
+              )
+            : undefined;
 
-          if (resolvedPath && fileByPath.has(resolvedPath)) {
-            const targetFileEntity = fileByPath.get(resolvedPath)!;
+        if (resolvedPath && fileByPath.has(resolvedPath)) {
+          const targetFileEntity = fileByPath.get(resolvedPath)!;
+          edges.push({
+            from: currentFileEntity.id,
+            to: targetFileEntity.id,
+            kind: 'import',
+            filePath: res.filePath,
+            line: imp.line,
+          });
 
-            // Edge: file -> imported file
-            edges.push({
-              from: currentFileEntity.id,
-              to: targetFileEntity.id,
-              kind: 'import',
-              filePath: res.filePath,
-              line: imp.line,
-            });
-
-            // Map individual specifiers
-            const targetExports = exportsByFile.get(resolvedPath);
-            if (targetExports) {
-              for (const spec of imp.specifiers) {
-                const targetEntity = targetExports.get(spec.importedName);
-                if (targetEntity) {
-                  resolvedImports.set(spec.localName, targetEntity);
-                  // Edge: file -> imported symbol
-                  edges.push({
-                    from: currentFileEntity.id,
-                    to: targetEntity.id,
-                    kind: 'import',
-                    filePath: res.filePath,
-                    line: imp.line,
-                  });
-                }
+          const targetExports = exportsByFile.get(resolvedPath);
+          if (targetExports) {
+            for (const spec of imp.specifiers) {
+              const targetEntity = targetExports.get(spec.importedName);
+              if (targetEntity) {
+                resolvedImports.set(spec.localName, targetEntity);
+                edges.push({
+                  from: currentFileEntity.id,
+                  to: targetEntity.id,
+                  kind: 'import',
+                  filePath: res.filePath,
+                  line: imp.line,
+                });
               }
             }
           }
-        } else {
-          // External npm package: create/link package entity
+        } else if (!isRelative) {
           const pkgName = this._extractPackageName(imp.moduleSpecifier);
           const pkgId = `pkg::${pkgName}`;
 
           if (!entities.has(pkgId)) {
-            const pkgEntity: CodeEntity = {
+            entities.set(pkgId, {
               id: pkgId,
               name: pkgName,
               kind: 'export',
@@ -119,8 +123,7 @@ export class DependencyGraphBuilder {
               startLine: 1,
               endLine: 1,
               isExported: true,
-            };
-            entities.set(pkgId, pkgEntity);
+            });
           }
 
           edges.push({
@@ -133,17 +136,13 @@ export class DependencyGraphBuilder {
         }
       }
 
-      // ── Process Calls ──
       const currentFileEntities = entitiesByFile.get(currentFilePath);
       for (const call of res.calls) {
         const callerId = call.callerEntityId ?? currentFileEntity.id;
-
-        // Check if callee is in imported symbols
         let targetEntity = resolvedImports.get(call.calleeName);
 
-        // If not imported, check if declared locally in current file
         if (!targetEntity && currentFileEntities) {
-          targetEntity = currentFileEntities.get(call.calleeName);
+          targetEntity = this._findLocalEntity(currentFileEntities, call.calleeName, callerId);
         }
 
         if (targetEntity && targetEntity.id !== callerId) {
@@ -157,11 +156,10 @@ export class DependencyGraphBuilder {
         }
       }
 
-      // ── Process Class Heritage (extends / implements) ──
       for (const h of res.heritage) {
         let targetEntity = resolvedImports.get(h.targetName);
         if (!targetEntity && currentFileEntities) {
-          targetEntity = currentFileEntities.get(h.targetName);
+          targetEntity = this._findLocalEntity(currentFileEntities, h.targetName, h.entityId);
         }
 
         if (targetEntity) {
@@ -176,14 +174,37 @@ export class DependencyGraphBuilder {
       }
     }
 
-    const graph: CodebaseGraph = {
+    return ok({
       entities,
       edges,
       scannedAt: new Date(),
       fileCount: indexResults.length,
-    };
+    });
+  }
 
-    return ok(graph);
+  private static _findLocalEntity(
+    fileEntities: Map<string, CodeEntity[]>,
+    name: string,
+    callerId: string,
+  ): CodeEntity | undefined {
+    const candidates = fileEntities.get(name);
+    if (!candidates || candidates.length === 0) {
+      return undefined;
+    }
+    if (candidates.length === 1) {
+      return candidates[0];
+    }
+    // Prefer a sibling method sharing the same class prefix when multiple entities share a name.
+    const callerSymbol = callerId.split('::').pop() ?? '';
+    const dotIndex = callerSymbol.indexOf('.');
+    if (dotIndex > 0) {
+      const classPrefix = `${callerSymbol.slice(0, dotIndex)}.${name}`;
+      const sameClassMatch = candidates.find((e) => e.id.endsWith(`::${classPrefix}`));
+      if (sameClassMatch) {
+        return sameClassMatch;
+      }
+    }
+    return candidates[0];
   }
 
   private static _resolveModulePath(
@@ -192,14 +213,22 @@ export class DependencyGraphBuilder {
     filesWithoutExt: Map<string, string>,
     fileByPath: Map<string, CodeEntity>,
   ): string | undefined {
+    if (specifier.startsWith('@/') || specifier.startsWith('~/')) {
+      const suffix = '/' + specifier.slice(2).replace(/\\/g, '/');
+      for (const [candidate, fullPath] of filesWithoutExt.entries()) {
+        if (candidate.endsWith(suffix) || candidate.endsWith(`${suffix}/index`)) {
+          return fullPath;
+        }
+      }
+      return undefined;
+    }
+
     const candidateBase = this._normalizePath(path.resolve(dir, specifier));
 
-    // Direct match (e.g. user imported with extension)
     if (fileByPath.has(candidateBase)) {
       return candidateBase;
     }
 
-    // Match with added extensions
     if (filesWithoutExt.has(candidateBase)) {
       return filesWithoutExt.get(candidateBase);
     }
@@ -211,26 +240,10 @@ export class DependencyGraphBuilder {
       }
     }
 
-    // Match directory index (e.g. ./services -> ./services/index.ts)
     for (const ext of RESOLUTION_EXTENSIONS) {
-      const indexPath = path.join(candidateBase, `index${ext}`);
+      const indexPath = this._normalizePath(path.join(candidateBase, `index${ext}`));
       if (fileByPath.has(indexPath)) {
         return indexPath;
-      }
-    }
-
-    // Alias / fallback match (e.g. @/components/Button -> /abs/path/src/components/Button)
-    if (!specifier.startsWith('.')) {
-      const parts = specifier.split(/[/\\]/);
-      if (parts.length > 1 && (parts[0] === '@' || parts[0] === '~' || parts[0].startsWith('@'))) {
-        const suffix = '/' + parts.slice(1).join('/');
-        for (const [candidate, fullPath] of filesWithoutExt.entries()) {
-          // Compare with normalized paths to avoid cross-platform slash issues
-          const normalizedCandidate = candidate.replace(/\\/g, '/');
-          if (normalizedCandidate.endsWith(suffix)) {
-            return fullPath;
-          }
-        }
       }
     }
 
