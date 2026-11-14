@@ -9,11 +9,12 @@ import { Logger } from '../core/logger';
 import { Registry } from '../core/registry';
 import { GraphStore } from '../core/graphStore';
 import { FileIndexer } from '../analyzer/codebase/fileIndexer';
+import { compileGlob, matchesAnyGlob } from '../core/globMatch';
 
 export class FileWatcherService implements vscode.Disposable {
   private _watcher: vscode.FileSystemWatcher | undefined;
   private _disposables: vscode.Disposable[] = [];
-  private _excludePatterns: string[] = [];
+  private _excludeMatchers: RegExp[] = [];
 
   constructor() {
     this._updateConfig();
@@ -27,18 +28,21 @@ export class FileWatcherService implements vscode.Disposable {
 
   private _updateConfig(): void {
     const config = vscode.workspace.getConfiguration('devxray');
-    this._excludePatterns = config.get<string[]>('excludePatterns', []);
+    const patterns = config.get<string[]>('excludePatterns', []);
+    this._excludeMatchers = patterns.map((pattern) => compileGlob(pattern));
   }
 
   private _isExcluded(filePath: string): boolean {
-    const isExcludedByGlob = this._excludePatterns.some((pattern) => {
-      // Basic manual glob check (simplified)
-      // For real use we'd use minimatch, but we'll do a simple substring check for now
-      const cleanPattern = pattern.replace(/\*/g, '');
-      return filePath.includes(cleanPattern);
-    });
+    const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const relativePath = workspaceRoot ? path.relative(workspaceRoot, filePath) : filePath;
+    const normalized = filePath.replace(/\\/g, '/');
 
-    return isExcludedByGlob || filePath.includes('node_modules') || filePath.includes('.git');
+    return (
+      matchesAnyGlob(relativePath, this._excludeMatchers) ||
+      matchesAnyGlob(filePath, this._excludeMatchers) ||
+      normalized.includes('/node_modules/') ||
+      normalized.includes('/.git/')
+    );
   }
 
   private _isSupportedExtension(filePath: string): boolean {

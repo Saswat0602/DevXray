@@ -111,19 +111,19 @@ export class CodebaseTreeProvider implements vscode.TreeDataProvider<EntityTreeN
 
       for (const entity of graph.entities.values()) {
         if (entity.kind === 'file') {
-          // Check if file is inside this dirPath
-          if (entity.filePath.startsWith(dirPath)) {
-            const relPath = entity.filePath.substring(dirPath.length);
-            const parts = relPath.split(/[/\\]/).filter(Boolean);
-            
-            if (parts.length > 0) {
-              const name = parts[0];
-              const isFolder = parts.length > 1;
-              const fullPath = path.join(dirPath, name);
-              
-              if (!children.has(name)) {
-                children.set(name, { type: isFolder ? 'folder' : 'file', fullPath });
-              }
+          const relPath = path.relative(dirPath, entity.filePath);
+          if (!relPath || relPath.startsWith('..') || path.isAbsolute(relPath)) {
+            continue;
+          }
+
+          const parts = relPath.split(/[/\\]/).filter(Boolean);
+          if (parts.length > 0) {
+            const name = parts[0];
+            const isFolder = parts.length > 1;
+            const fullPath = path.join(dirPath, name);
+
+            if (!children.has(name)) {
+              children.set(name, { type: isFolder ? 'folder' : 'file', fullPath });
             }
           }
         }

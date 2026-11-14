@@ -1,13 +1,54 @@
 // src/commands/deleteDeadCode.ts
 // ─────────────────────────────────────────────────────────────────────────────
 // Command handler: devxray.deleteDeadCode
-// Safely deletes unused code by line range (with user confirmation).
+// Safely deletes unused code by exact AST range (with user confirmation).
 // ─────────────────────────────────────────────────────────────────────────────
 
 import * as vscode from 'vscode';
 import * as path from 'path';
+import * as ts from 'typescript';
 import { Logger } from '../core/logger';
+import { CodeEntity } from '../core/types/CodeEntity';
 import { DeadCodeTreeNode } from '../providers/DeadCodeTreeProvider';
+
+function findEntityRange(document: vscode.TextDocument, entity: CodeEntity): vscode.Range | undefined {
+  const sourceFile = ts.createSourceFile(
+    entity.filePath,
+    document.getText(),
+    ts.ScriptTarget.Latest,
+    true,
+  );
+
+  let matched: vscode.Range | undefined;
+  const visit = (node: ts.Node): void => {
+    if (matched) {
+      return;
+    }
+    const startLine = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
+    const endLine = sourceFile.getLineAndCharacterOfPosition(node.getEnd()).line + 1;
+    if (startLine === entity.startLine && endLine === entity.endLine) {
+      const startPos = document.positionAt(node.getStart(sourceFile));
+      const endPos = document.positionAt(node.getEnd());
+      const startPrefix = document.lineAt(startPos.line).text.slice(0, startPos.character);
+      const endSuffix = document.lineAt(endPos.line).text.slice(endPos.character);
+
+      if (startPrefix.trim().length === 0 && endSuffix.trim().length === 0) {
+        const lineEnd =
+          endPos.line + 1 < document.lineCount
+            ? new vscode.Position(endPos.line + 1, 0)
+            : document.lineAt(endPos.line).range.end;
+        matched = new vscode.Range(new vscode.Position(startPos.line, 0), lineEnd);
+      } else {
+        matched = new vscode.Range(startPos, endPos);
+      }
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sourceFile);
+  return matched;
+}
 
 export function registerDeleteDeadCodeCommand(context: vscode.ExtensionContext): vscode.Disposable {
   void context;
@@ -22,11 +63,10 @@ export function registerDeleteDeadCodeCommand(context: vscode.ExtensionContext):
       const entity = node.entity;
       const fileName = path.basename(entity.filePath);
 
-      // Confirm before deleting
       const confirmation = await vscode.window.showWarningMessage(
         `Are you sure you want to delete ${entity.name} (${entity.kind}) from ${fileName}?`,
         { modal: true },
-        'Delete'
+        'Delete',
       );
 
       if (confirmation !== 'Delete') {
@@ -38,35 +78,28 @@ export function registerDeleteDeadCodeCommand(context: vscode.ExtensionContext):
         const edit = new vscode.WorkspaceEdit();
 
         if (entity.kind === 'file') {
-          // Delete entire file
           edit.deleteFile(uri, { ignoreIfNotExists: true, recursive: false });
         } else {
-          // Delete the line range
-          // Lines in AST are 1-indexed, VS Code uses 0-indexed ranges
-          // To delete the whole lines including newline, we delete from (startLine-1, 0) to (endLine, 0)
-          const startLine = Math.max(0, entity.startLine - 1);
-          const endLine = entity.endLine; // The start of the next line (0-indexed)
-          
-          const range = new vscode.Range(
-            new vscode.Position(startLine, 0),
-            new vscode.Position(endLine, 0) // Up to column 0 of the line *after* the endLine
-          );
-          
-          edit.delete(uri, range);
+          const document = await vscode.workspace.openTextDocument(uri);
+          const astRange = findEntityRange(document, entity);
+          if (!astRange) {
+            throw new Error(
+              `Could not match AST range for ${entity.name} at lines ${entity.startLine}-${entity.endLine}. Re-run Analyze Project and try again.`,
+            );
+          }
+          edit.delete(uri, astRange);
         }
 
         const success = await vscode.workspace.applyEdit(edit);
         if (success) {
           Logger.info('deleteDeadCode', `Successfully deleted ${entity.name}`);
-          // Note: The file watcher will catch this edit and update the graph automatically!
         } else {
           throw new Error('WorkspaceEdit was rejected.');
         }
-
       } catch (e) {
         Logger.error('deleteDeadCode', 'Failed to delete dead code', e);
         void vscode.window.showErrorMessage(`DevXray: Failed to delete code - ${String(e)}`);
       }
-    }
+    },
   );
 }
