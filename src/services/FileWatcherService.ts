@@ -11,19 +11,33 @@ import { GraphStore } from '../core/graphStore';
 import { FileIndexer } from '../analyzer/codebase/fileIndexer';
 import { compileGlob, matchesAnyGlob } from '../core/globMatch';
 
+const FILE_CHANGE_DEBOUNCE_MS = 300;
+const SAVE_DEBOUNCE_MS = 1_000;
+
 export class FileWatcherService implements vscode.Disposable {
   private _watcher: vscode.FileSystemWatcher | undefined;
   private _disposables: vscode.Disposable[] = [];
   private _excludeMatchers: RegExp[] = [];
+  private _pendingChanges = new Map<string, ReturnType<typeof setTimeout>>();
+  private _saveTimer: ReturnType<typeof setTimeout> | undefined;
+  private _context: vscode.ExtensionContext | undefined;
 
   constructor() {
     this._updateConfig();
 
-    vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration('devxray.excludePatterns')) {
-        this._updateConfig();
-      }
-    }, null, this._disposables);
+    vscode.workspace.onDidChangeConfiguration(
+      (e) => {
+        if (e.affectsConfiguration('devxray.excludePatterns')) {
+          this._updateConfig();
+        }
+      },
+      null,
+      this._disposables,
+    );
+  }
+
+  public setExtensionContext(context: vscode.ExtensionContext): void {
+    this._context = context;
   }
 
   private _updateConfig(): void {
@@ -55,24 +69,49 @@ export class FileWatcherService implements vscode.Disposable {
       this._watcher.dispose();
     }
 
-    // Watch all files in workspace
     const pattern = new vscode.RelativePattern(workspaceRoot, '**/*');
     this._watcher = vscode.workspace.createFileSystemWatcher(pattern);
 
-    this._watcher.onDidChange((uri) => this._handleFileChange(uri), this, this._disposables);
-    this._watcher.onDidCreate((uri) => this._handleFileChange(uri), this, this._disposables);
+    this._watcher.onDidChange((uri) => this._scheduleFileChange(uri), this, this._disposables);
+    this._watcher.onDidCreate((uri) => this._scheduleFileChange(uri), this, this._disposables);
     this._watcher.onDidDelete((uri) => this._handleFileDelete(uri), this, this._disposables);
 
     Logger.info('FileWatcherService', 'Started watching for file changes', { workspaceRoot });
   }
 
-  private async _handleFileChange(uri: vscode.Uri): Promise<void> {
+  private _scheduleFileChange(uri: vscode.Uri): void {
     const filePath = uri.fsPath;
-
     if (this._isExcluded(filePath) || !this._isSupportedExtension(filePath)) {
       return;
     }
 
+    const existing = this._pendingChanges.get(filePath);
+    if (existing) {
+      clearTimeout(existing);
+    }
+
+    const timer = setTimeout(() => {
+      this._pendingChanges.delete(filePath);
+      void this._handleFileChange(filePath);
+    }, FILE_CHANGE_DEBOUNCE_MS);
+    this._pendingChanges.set(filePath, timer);
+  }
+
+  private _scheduleSave(graphStore: GraphStore): void {
+    if (!this._context) {
+      return;
+    }
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer);
+    }
+    const ctx = this._context;
+    this._saveTimer = setTimeout(() => {
+      this._saveTimer = undefined;
+      void graphStore.saveToStorage(ctx);
+    }, SAVE_DEBOUNCE_MS);
+  }
+
+  private async _handleFileChange(filePath: string): Promise<void> {
     Logger.debug('FileWatcherService', 'File changed, updating index', { filePath });
 
     try {
@@ -81,6 +120,7 @@ export class FileWatcherService implements vscode.Disposable {
         const graphStore = Registry.has(GraphStore) ? Registry.get(GraphStore) : undefined;
         if (graphStore) {
           graphStore.updateFile(indexResult.data);
+          this._scheduleSave(graphStore);
         }
       } else {
         Logger.warn('FileWatcherService', 'Failed to index changed file', indexResult.error);
@@ -92,9 +132,15 @@ export class FileWatcherService implements vscode.Disposable {
 
   private _handleFileDelete(uri: vscode.Uri): void {
     const filePath = uri.fsPath;
-    
+
     if (this._isExcluded(filePath) || !this._isSupportedExtension(filePath)) {
       return;
+    }
+
+    const existing = this._pendingChanges.get(filePath);
+    if (existing) {
+      clearTimeout(existing);
+      this._pendingChanges.delete(filePath);
     }
 
     Logger.debug('FileWatcherService', 'File deleted, removing from index', { filePath });
@@ -102,10 +148,21 @@ export class FileWatcherService implements vscode.Disposable {
     const graphStore = Registry.has(GraphStore) ? Registry.get(GraphStore) : undefined;
     if (graphStore) {
       graphStore.removeFile(filePath);
+      this._scheduleSave(graphStore);
     }
   }
 
   public dispose(): void {
+    for (const timer of this._pendingChanges.values()) {
+      clearTimeout(timer);
+    }
+    this._pendingChanges.clear();
+
+    if (this._saveTimer) {
+      clearTimeout(this._saveTimer);
+      this._saveTimer = undefined;
+    }
+
     if (this._watcher) {
       this._watcher.dispose();
     }

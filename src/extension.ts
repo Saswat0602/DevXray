@@ -66,6 +66,7 @@ export function activate(context: vscode.ExtensionContext): void {
   const variableTracker = new VariableTracker();
   const sidebarProvider = new SidebarProvider(context.extensionUri);
   const fileWatcher = new FileWatcherService();
+  fileWatcher.setExtensionContext(context);
 
   // Load previous state if available
   void graphStore.loadFromStorage(context);
@@ -171,17 +172,63 @@ export function activate(context: vscode.ExtensionContext): void {
     )
   );
 
-  // Initial analysis for the currently open file
+  // Debounce performance analysis per document so typing does not re-parse on every keystroke.
+  const analysisTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const scheduleAnalysis = (document: vscode.TextDocument): void => {
+    const key = document.uri.toString();
+    const existing = analysisTimers.get(key);
+    if (existing) {
+      clearTimeout(existing);
+    }
+    const timer = setTimeout(() => {
+      analysisTimers.delete(key);
+      PerformanceDiagnostics.analyzeDocument(document);
+    }, 300);
+    analysisTimers.set(key, timer);
+  };
+
   if (vscode.window.activeTextEditor) {
     PerformanceDiagnostics.analyzeDocument(vscode.window.activeTextEditor.document);
   }
 
   context.subscriptions.push(
-    vscode.workspace.onDidChangeTextDocument(event => {
-      PerformanceDiagnostics.analyzeDocument(event.document);
+    {
+      dispose: (): void => {
+        for (const timer of analysisTimers.values()) {
+          clearTimeout(timer);
+        }
+        analysisTimers.clear();
+      },
+    },
+    vscode.workspace.onDidChangeTextDocument((event) => {
+      scheduleAnalysis(event.document);
     }),
-    vscode.workspace.onDidOpenTextDocument(document => {
+    vscode.workspace.onDidOpenTextDocument((document) => {
       PerformanceDiagnostics.analyzeDocument(document);
+    }),
+    vscode.workspace.onDidCloseTextDocument((document) => {
+      const key = document.uri.toString();
+      const existing = analysisTimers.get(key);
+      if (existing) {
+        clearTimeout(existing);
+        analysisTimers.delete(key);
+      }
+      PerformanceDiagnostics.clear(document.uri);
+    }),
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration('devxray.enablePerformanceAnalysis')) {
+        const enabled = vscode.workspace
+          .getConfiguration('devxray')
+          .get<boolean>('enablePerformanceAnalysis', true);
+        if (!enabled) {
+          PerformanceDiagnostics.clearAll();
+        } else {
+          for (const doc of vscode.workspace.textDocuments) {
+            PerformanceDiagnostics.analyzeDocument(doc);
+          }
+        }
+        perfCodeLensProvider.refresh();
+      }
     })
   );
 

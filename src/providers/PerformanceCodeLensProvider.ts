@@ -27,9 +27,7 @@ export class PerformanceCodeLensProvider implements vscode.CodeLensProvider {
       return [];
     }
 
-    // This analyzes the document, updates diagnostics, and returns issues.
-    // It's called automatically by VS Code when the document changes (debounced).
-    const issues = PerformanceDiagnostics.analyzeDocument(document);
+    const issues = PerformanceDiagnostics.getIssues(document);
 
     return issues.map(issue => {
       const range = new vscode.Range(issue.line, 0, issue.line, 0);
