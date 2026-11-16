@@ -3,9 +3,10 @@
 // Webview panel to display the chronological timeline of a tracked variable.
 // ─────────────────────────────────────────────────────────────────────────────
 
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { Registry } from '../core/registry';
-import { VariableTracker } from '../analyzer/debugger/variableTracker';
+import { VariableTracker, VariableHistoryEntry } from '../analyzer/debugger/variableTracker';
 import { buildWebviewCsp, escapeHtml } from './webviewSecurity';
 
 export class VariableTimelinePanel {
@@ -79,15 +80,19 @@ export class VariableTimelinePanel {
     this._panel.webview.html = this._getHtmlForWebview(history);
   }
 
-  private _getHtmlForWebview(history: { timestamp: number; value: string }[]): string {
+  private _getHtmlForWebview(history: VariableHistoryEntry[]): string {
     const csp = buildWebviewCsp(this._panel.webview.cspSource);
     const items = history.map((h, i) => {
       const time = new Date(h.timestamp).toLocaleTimeString();
+      const locationSuffix =
+        h.filePath && h.line !== undefined
+          ? ` &middot; ${escapeHtml(path.basename(h.filePath))}:${h.line}`
+          : '';
       return `
         <div class="timeline-item">
           <div class="timeline-dot"></div>
           <div class="timeline-content">
-            <div class="timeline-time">Step ${i + 1} &middot; ${escapeHtml(time)}</div>
+            <div class="timeline-time">Step ${i + 1} &middot; ${escapeHtml(time)}${locationSuffix}</div>
             <div class="timeline-value"><code>${escapeHtml(h.value)}</code></div>
           </div>
         </div>

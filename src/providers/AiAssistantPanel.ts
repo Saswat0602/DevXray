@@ -109,6 +109,15 @@ export class AiAssistantPanel {
     this._messages.push({ role: 'user', content: text });
     this._updateWebview(undefined, true);
 
+    const graphStore = Registry.has(GraphStore) ? Registry.get(GraphStore) : undefined;
+    if (graphStore && this._messages[0]?.role === 'system') {
+      const focusedContext = ContextBuilder.buildContext(graphStore, { query: text });
+      this._messages[0] = {
+        role: 'system',
+        content: `You are DevXray, an expert AI coding assistant. You have deep knowledge of the user's project structure based on the following context.\n\n${focusedContext}\n\nAnswer the user's questions clearly and concisely. Format code blocks properly.`,
+      };
+    }
+
     try {
       const response = await LlmService.generateResponse(this._messages);
       this._messages.push({ role: 'assistant', content: response });
