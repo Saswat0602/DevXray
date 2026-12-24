@@ -3,11 +3,11 @@
 // Webview panel to display the chronological timeline of a tracked variable.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return */
-
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { Registry } from '../core/registry';
-import { VariableTracker } from '../analyzer/debugger/variableTracker';
+import { VariableTracker, VariableHistoryEntry } from '../analyzer/debugger/variableTracker';
+import { buildWebviewCsp, escapeHtml } from './webviewSecurity';
 
 export class VariableTimelinePanel {
   public static currentPanels = new Map<string, VariableTimelinePanel>();
@@ -33,7 +33,11 @@ export class VariableTimelinePanel {
       const sub = tracker.onDidChangeTracking(() => {
         this._update();
       });
-      this._disposables.push({ dispose: () => sub.dispose() });
+      this._disposables.push({
+        dispose: (): void => {
+          sub.dispose();
+        },
+      });
     }
   }
 
@@ -76,15 +80,20 @@ export class VariableTimelinePanel {
     this._panel.webview.html = this._getHtmlForWebview(history);
   }
 
-  private _getHtmlForWebview(history: { timestamp: number, value: string }[]): string {
+  private _getHtmlForWebview(history: VariableHistoryEntry[]): string {
+    const csp = buildWebviewCsp(this._panel.webview.cspSource);
     const items = history.map((h, i) => {
       const time = new Date(h.timestamp).toLocaleTimeString();
+      const locationSuffix =
+        h.filePath && h.line !== undefined
+          ? ` &middot; ${escapeHtml(path.basename(h.filePath))}:${h.line}`
+          : '';
       return `
         <div class="timeline-item">
           <div class="timeline-dot"></div>
           <div class="timeline-content">
-            <div class="timeline-time">Step ${i + 1} &middot; ${time}</div>
-            <div class="timeline-value"><code>${h.value}</code></div>
+            <div class="timeline-time">Step ${i + 1} &middot; ${escapeHtml(time)}${locationSuffix}</div>
+            <div class="timeline-value"><code>${escapeHtml(h.value)}</code></div>
           </div>
         </div>
       `;
@@ -102,6 +111,7 @@ export class VariableTimelinePanel {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="${csp}">
   <title>Variable Timeline</title>
   <style>
     body {
@@ -175,7 +185,7 @@ export class VariableTimelinePanel {
   </style>
 </head>
 <body>
-  <h2>Tracking: <code>${this._variableName}</code></h2>
+  <h2>Tracking: <code>${escapeHtml(this._variableName)}</code></h2>
   ${history.length > 0 ? `<div class="timeline">${items}</div>` : emptyState}
 </body>
 </html>`;

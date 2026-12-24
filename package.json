@@ -7,7 +7,7 @@
   "icon": "icon.png",
   "repository": {
     "type": "git",
-    "url": "https://github.com/saswat/devxray"
+    "url": "https://github.com/Saswat0602/DevXray"
   },
   "license": "MIT",
   "engines": {
@@ -101,6 +101,18 @@
         "title": "Ask AI",
         "category": "DevXray",
         "icon": "$(sparkle)"
+      },
+      {
+        "command": "devxray.showVariableTimeline",
+        "title": "Show Variable Timeline",
+        "category": "DevXray",
+        "icon": "$(history)"
+      },
+      {
+        "command": "devxray.setApiKey",
+        "title": "Set AI API Key",
+        "category": "DevXray",
+        "icon": "$(key)"
       }
     ],
     "viewsContainers": {
@@ -321,7 +333,7 @@
         "devxray.ai.apiKey": {
           "type": "string",
           "default": "",
-          "description": "Your OpenRouter API Key (if using openrouter)."
+          "description": "Deprecated: use the 'DevXray: Set AI API Key' command to store your OpenRouter key securely in VS Code SecretStorage."
         },
         "devxray.ai.localEndpoint": {
           "type": "string",
@@ -340,7 +352,7 @@
     "pretest": "npm run compile && npm run lint",
     "test": "node ./out/test/runTest.js",
     "test:unit": "npm run compile && node ./out/test/runUnitTests.js",
-    "reinstall": "npm run compile && vsce package --allow-missing-repository --baseContentUrl https://github.com/saswat/devxray --out devxray-latest.vsix && '/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code' --install-extension devxray-latest.vsix --force"
+    "reinstall": "npm run compile && vsce package --allow-missing-repository --baseContentUrl https://github.com/Saswat0602/DevXray --out devxray-latest.vsix && code --install-extension devxray-latest.vsix --force"
   },
   "devDependencies": {
     "@types/glob": "^8.1.0",
@@ -352,8 +364,7 @@
     "@vscode/test-electron": "^2.5.2",
     "eslint": "^8.57.0",
     "glob": "^13.0.6",
-    "mocha": "^12.0.2",
-    "typescript": "^5.4.0"
+    "mocha": "^12.0.2"
   },
   "dependencies": {
     "@vscode/codicons": "^0.0.46-24",

@@ -37,6 +37,7 @@ import { VariableTreeProvider } from './providers/VariableTreeProvider';
 import { PerformanceCodeLensProvider } from './providers/PerformanceCodeLensProvider';
 import { PerformanceDiagnostics } from './providers/PerformanceDiagnostics';
 import { FileWatcherService } from './services/FileWatcherService';
+import { LlmService } from './analyzer/ai/LlmService';
 
 // ── Extension lifecycle ──────────────────────────────────────────────────────
 
@@ -59,11 +60,13 @@ export function activate(context: vscode.ExtensionContext): void {
   });
 
   // ── 2. Instantiate core services & providers ────────────────────────────
+  LlmService.initializeSecrets(context.secrets);
   const graphStore = new GraphStore();
   const npmService = new NpmRegistryService();
   const variableTracker = new VariableTracker();
   const sidebarProvider = new SidebarProvider(context.extensionUri);
   const fileWatcher = new FileWatcherService();
+  fileWatcher.setExtensionContext(context);
 
   // Load previous state if available
   void graphStore.loadFromStorage(context);
@@ -116,7 +119,27 @@ export function activate(context: vscode.ExtensionContext): void {
     registerTrackVariableCommand(context),
     registerUntrackVariableCommand(context),
     registerShowVariableTimelineCommand(context),
-    registerAskAiCommand(context)
+    registerAskAiCommand(context),
+    vscode.commands.registerCommand('devxray.openDashboard', async () => {
+      await vscode.commands.executeCommand('devxray.sidebarView.focus');
+    }),
+    vscode.commands.registerCommand('devxray.setApiKey', async () => {
+      const apiKey = await vscode.window.showInputBox({
+        prompt: 'Enter your OpenRouter API key (stored securely in VS Code SecretStorage)',
+        password: true,
+        ignoreFocusOut: true,
+      });
+      if (apiKey === undefined) {
+        return;
+      }
+      const trimmed = apiKey.trim();
+      if (!trimmed) {
+        void vscode.window.showWarningMessage('DevXray: API key was empty and not saved.');
+        return;
+      }
+      await LlmService.storeApiKey(trimmed);
+      void vscode.window.showInformationMessage('DevXray: AI API key saved securely.');
+    })
   );
 
   // Tree Views
@@ -124,6 +147,8 @@ export function activate(context: vscode.ExtensionContext): void {
   const deadCodeTreeProvider = new DeadCodeTreeProvider();
   const dependencyTreeProvider = new DependencyTreeProvider();
   const variableTreeProvider = new VariableTreeProvider();
+
+  Registry.register(DependencyTreeProvider, dependencyTreeProvider);
   
   context.subscriptions.push(
     vscode.window.registerTreeDataProvider('devxray.codebaseTree', codebaseTreeProvider),
@@ -147,17 +172,63 @@ export function activate(context: vscode.ExtensionContext): void {
     )
   );
 
-  // Initial analysis for the currently open file
+  // Debounce performance analysis per document so typing does not re-parse on every keystroke.
+  const analysisTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const scheduleAnalysis = (document: vscode.TextDocument): void => {
+    const key = document.uri.toString();
+    const existing = analysisTimers.get(key);
+    if (existing) {
+      clearTimeout(existing);
+    }
+    const timer = setTimeout(() => {
+      analysisTimers.delete(key);
+      PerformanceDiagnostics.analyzeDocument(document);
+    }, 300);
+    analysisTimers.set(key, timer);
+  };
+
   if (vscode.window.activeTextEditor) {
     PerformanceDiagnostics.analyzeDocument(vscode.window.activeTextEditor.document);
   }
 
   context.subscriptions.push(
-    vscode.workspace.onDidChangeTextDocument(event => {
-      PerformanceDiagnostics.analyzeDocument(event.document);
+    {
+      dispose: (): void => {
+        for (const timer of analysisTimers.values()) {
+          clearTimeout(timer);
+        }
+        analysisTimers.clear();
+      },
+    },
+    vscode.workspace.onDidChangeTextDocument((event) => {
+      scheduleAnalysis(event.document);
     }),
-    vscode.workspace.onDidOpenTextDocument(document => {
+    vscode.workspace.onDidOpenTextDocument((document) => {
       PerformanceDiagnostics.analyzeDocument(document);
+    }),
+    vscode.workspace.onDidCloseTextDocument((document) => {
+      const key = document.uri.toString();
+      const existing = analysisTimers.get(key);
+      if (existing) {
+        clearTimeout(existing);
+        analysisTimers.delete(key);
+      }
+      PerformanceDiagnostics.clear(document.uri);
+    }),
+    vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration('devxray.enablePerformanceAnalysis')) {
+        const enabled = vscode.workspace
+          .getConfiguration('devxray')
+          .get<boolean>('enablePerformanceAnalysis', true);
+        if (!enabled) {
+          PerformanceDiagnostics.clearAll();
+        } else {
+          for (const doc of vscode.workspace.textDocuments) {
+            PerformanceDiagnostics.analyzeDocument(doc);
+          }
+        }
+        perfCodeLensProvider.refresh();
+      }
     })
   );
 

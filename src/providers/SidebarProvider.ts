@@ -13,7 +13,15 @@ import {
 
 import { Registry } from '../core/registry';
 import { GraphStore } from '../core/graphStore';
+import { ProjectHealthService } from '../analyzer/dashboard/ProjectHealthService';
 import { serializeGraph } from '../core/types/WebviewMessage';
+
+const ALLOWED_VIEW_IDS = new Set<string>([
+  'devxray.codebaseTree',
+  'devxray.deadCodeTree',
+  'devxray.dependencyTree',
+  'devxray.variableTree',
+]);
 
 export class SidebarProvider implements vscode.WebviewViewProvider {
   public static readonly VIEW_ID = 'devxray.sidebarView';
@@ -70,7 +78,8 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
       case 'READY': {
         Logger.info('SidebarProvider', 'Webview ready');
         if (Registry.has(GraphStore)) {
-          const graph = Registry.get(GraphStore).getGraph();
+          const graphStore = Registry.get(GraphStore);
+          const graph = graphStore.getGraph();
           if (graph) {
             this.postMessage({
               type: 'SCAN_COMPLETE',
@@ -84,6 +93,10 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
             this.postMessage({
               type: 'GRAPH_UPDATED',
               payload: serializeGraph(graph),
+            });
+            this.postMessage({
+              type: 'UPDATE_HEALTH_SCORE',
+              payload: ProjectHealthService.computeScores(graphStore, []),
             });
           }
         }
@@ -100,6 +113,17 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
 
       case 'REQUEST_SCAN_DEPENDENCIES':
         void vscode.commands.executeCommand('devxray.scanDependencies');
+        break;
+
+      case 'REQUEST_FOCUS_VIEW': {
+        if (ALLOWED_VIEW_IDS.has(message.payload.viewId)) {
+          void vscode.commands.executeCommand(`${message.payload.viewId}.focus`);
+        }
+        break;
+      }
+
+      case 'REQUEST_ASK_AI':
+        void vscode.commands.executeCommand('devxray.askAi');
         break;
 
       case 'OPEN_FILE': {
@@ -392,49 +416,43 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     <div class="divider"></div>
     <div class="section-label">Modules</div>
 
-    <button class="nav-item off">
+    <button class="nav-item" onclick="focusView('devxray.codebaseTree')">
       <i class="codicon codicon-type-hierarchy"></i>
       <span class="nav-label">Codebase Explorer</span>
-      <span class="nav-badge">Phase 3</span>
     </button>
 
-    <button class="nav-item off">
+    <button class="nav-item" onclick="focusView('devxray.deadCodeTree')">
       <i class="codicon codicon-warning"></i>
       <span class="nav-label">Dead Code Hunter</span>
-      <span class="nav-badge">Phase 4</span>
     </button>
 
     <button class="nav-item" onclick="doScanDeps()">
       <i class="codicon codicon-package"></i>
       <span class="nav-label">Dependency Detective</span>
-      <span class="nav-badge">Phase 5</span>
     </button>
 
-    <button class="nav-item off">
+    <button class="nav-item" onclick="doAnalyzeFile()">
       <i class="codicon codicon-dashboard"></i>
-      <span class="nav-label">Performance Analyzer</span>
-      <span class="nav-badge">Phase 6</span>
+      <span class="nav-label">Analyze Current File</span>
     </button>
 
-    <button class="nav-item off">
+    <button class="nav-item" onclick="focusView('devxray.variableTree')">
       <i class="codicon codicon-debug-alt"></i>
       <span class="nav-label">Variable Tracker</span>
-      <span class="nav-badge">Phase 7</span>
     </button>
 
     <div class="divider"></div>
 
-    <button class="nav-item off">
+    <button class="nav-item" onclick="post('REQUEST_ASK_AI')">
       <i class="codicon codicon-sparkle"></i>
       <span class="nav-label">Ask DevXray (AI)</span>
-      <span class="nav-badge">Phase 8</span>
     </button>
 
   </div>
 
   <!-- footer -->
   <div class="footer">
-    <span class="footer-text">DevXray · Phase 2</span>
+    <span class="footer-text">DevXray · v0.1.0</span>
     <button class="footer-btn" onclick="post('REQUEST_ANALYZE_PROJECT')">Re-scan</button>
   </div>
 
@@ -471,6 +489,14 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     function doScanDeps() {
       setState('busy', 'Scanning dependencies…');
       post('REQUEST_SCAN_DEPENDENCIES');
+    }
+
+    function doAnalyzeFile() {
+      post('REQUEST_ANALYZE_FILE', {});
+    }
+
+    function focusView(viewId) {
+      post('REQUEST_FOCUS_VIEW', { viewId });
     }
 
     window.addEventListener('message', ({ data: m }) => {

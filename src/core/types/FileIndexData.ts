@@ -66,4 +66,6 @@ export interface FileIndexResult {
   readonly heritage: ReadonlyArray<HeritageRecord>;
   /** Total count of performance anti-patterns discovered during indexing */
   readonly performanceIssueCount?: number;
+  /** Name of the default-exported entity in this file, if any */
+  readonly defaultExportName?: string;
 }

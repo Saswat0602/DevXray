@@ -6,32 +6,45 @@
 import * as https from 'https';
 import { Logger } from '../core/logger';
 
+interface CacheEntry {
+  version: string | null;
+  expiresAt: number;
+}
+
+const REQUEST_TIMEOUT_MS = 8_000;
+const CACHE_TTL_MS = 5 * 60_000;
+
 export class NpmRegistryService {
-  private _versionCache = new Map<string, string | null>();
+  private _versionCache = new Map<string, CacheEntry>();
   private _pendingRequests = new Map<string, Promise<string | null>>();
 
   /**
    * Fetches the latest version of a package from the npm registry.
-   * Caches the result in-memory so subsequent calls for the same package are instant.
+   * Caches successful lookups and 404 responses for a bounded TTL;
+   * transient network errors are not cached so future scans retry.
    */
   public async getLatestVersion(packageName: string): Promise<string | null> {
-    if (this._versionCache.has(packageName)) {
-      return this._versionCache.get(packageName) ?? null;
+    const cached = this._versionCache.get(packageName);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.version;
     }
 
-    if (this._pendingRequests.has(packageName)) {
-      return this._pendingRequests.get(packageName)!;
+    const pending = this._pendingRequests.get(packageName);
+    if (pending) {
+      return pending;
     }
 
     const promise = this._fetchFromRegistry(packageName)
-      .then(version => {
-        this._versionCache.set(packageName, version);
+      .then((version) => {
+        this._versionCache.set(packageName, {
+          version,
+          expiresAt: Date.now() + CACHE_TTL_MS,
+        });
         this._pendingRequests.delete(packageName);
         return version;
       })
-      .catch(err => {
+      .catch((err: unknown) => {
         Logger.warn('NpmRegistryService', `Failed to fetch version for ${packageName}`, err);
-        this._versionCache.set(packageName, null);
         this._pendingRequests.delete(packageName);
         return null;
       });
@@ -42,32 +55,38 @@ export class NpmRegistryService {
 
   private _fetchFromRegistry(packageName: string): Promise<string | null> {
     return new Promise((resolve, reject) => {
-      // Use the minimal dist-tags endpoint which is fast and lightweight
       const url = `https://registry.npmjs.org/-/package/${encodeURIComponent(packageName)}/dist-tags`;
 
-      https.get(url, (res) => {
+      const req = https.get(url, (res) => {
         if (res.statusCode !== 200) {
-          // 404 means package not found (maybe private or typo)
           res.resume();
           if (res.statusCode === 404) {
             resolve(null);
           } else {
-            reject(new Error(`Status Code: ${res.statusCode}`));
+            reject(new Error(`Status Code: ${res.statusCode ?? 'unknown'}`));
           }
           return;
         }
 
         let rawData = '';
-        res.on('data', (chunk) => { rawData += chunk; });
+        res.on('data', (chunk: Buffer | string) => {
+          rawData += chunk.toString();
+        });
         res.on('end', () => {
           try {
-            const parsedData = JSON.parse(rawData) as { latest?: string };
-            resolve(parsedData.latest ?? null);
+            const parsedData = JSON.parse(rawData) as { latest?: unknown };
+            resolve(typeof parsedData.latest === 'string' ? parsedData.latest : null);
           } catch (e) {
             reject(e);
           }
         });
-      }).on('error', (e) => {
+      });
+
+      req.setTimeout(REQUEST_TIMEOUT_MS, () => {
+        req.destroy(new Error(`npm registry request timed out after ${REQUEST_TIMEOUT_MS}ms`));
+      });
+
+      req.on('error', (e) => {
         reject(e);
       });
     });

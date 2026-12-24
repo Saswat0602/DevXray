@@ -53,7 +53,7 @@ export type WebviewToExtensionMessage =
     }
   | {
       type: 'REQUEST_ANALYZE_FILE';
-      payload: { filePath: string };
+      payload: { filePath?: string };
     }
   | {
       type: 'OPEN_FILE';
@@ -61,6 +61,19 @@ export type WebviewToExtensionMessage =
     }
   | {
       type: 'REQUEST_SCAN_DEPENDENCIES';
+    }
+  | {
+      type: 'REQUEST_FOCUS_VIEW';
+      payload: {
+        viewId:
+          | 'devxray.codebaseTree'
+          | 'devxray.deadCodeTree'
+          | 'devxray.dependencyTree'
+          | 'devxray.variableTree';
+      };
+    }
+  | {
+      type: 'REQUEST_ASK_AI';
     };
 
 // ── Serialized Graph (safe for postMessage) ───────────────────────────────────

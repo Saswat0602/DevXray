@@ -3,14 +3,21 @@
 // Webview panel for the AI Chat Assistant.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-argument */
-
 import * as vscode from 'vscode';
 import { Registry } from '../core/registry';
 import { GraphStore } from '../core/graphStore';
 import { ContextBuilder } from '../analyzer/ai/contextBuilder';
 import { LlmService, ChatMessage } from '../analyzer/ai/LlmService';
 import { Logger } from '../core/logger';
+import { buildWebviewCsp, createNonce } from './webviewSecurity';
+
+function isSendMessagePayload(raw: unknown): raw is { command: 'sendMessage'; text: string } {
+  if (typeof raw !== 'object' || raw === null) {
+    return false;
+  }
+  const candidate = raw as Record<string, unknown>;
+  return candidate.command === 'sendMessage' && typeof candidate.text === 'string';
+}
 
 export class AiAssistantPanel {
   public static currentPanel: AiAssistantPanel | undefined;
@@ -18,8 +25,6 @@ export class AiAssistantPanel {
 
   private readonly _panel: vscode.WebviewPanel;
   private _disposables: vscode.Disposable[] = [];
-  
-  // The conversation history
   private _messages: ChatMessage[] = [];
 
   private constructor(panel: vscode.WebviewPanel, extensionUri: vscode.Uri) {
@@ -28,28 +33,23 @@ export class AiAssistantPanel {
 
     this._panel.webview.options = {
       enableScripts: true,
-      localResourceRoots: [extensionUri]
+      localResourceRoots: [extensionUri],
     };
 
-    this._panel.webview.html = this._getHtmlForWebview();
+    this._panel.webview.html = this._getHtmlForWebview(this._panel.webview);
 
-    // Listen for panel closure
     this._panel.onDidDispose(() => this.dispose(), null, this._disposables);
 
-    // Handle messages from the webview
     this._panel.webview.onDidReceiveMessage(
-      async (message) => {
-        switch (message.command) {
-          case 'sendMessage':
-            await this._handleUserMessage(message.text);
-            return;
+      async (message: unknown) => {
+        if (isSendMessagePayload(message)) {
+          await this._handleUserMessage(message.text);
         }
       },
       null,
-      this._disposables
+      this._disposables,
     );
 
-    // Initialize conversation
     this._initializeConversation();
   }
 
@@ -63,7 +63,7 @@ export class AiAssistantPanel {
       AiAssistantPanel.viewType,
       'Ask DevXray (AI)',
       vscode.ViewColumn.Beside,
-      { enableScripts: true, retainContextWhenHidden: true }
+      { enableScripts: true, retainContextWhenHidden: true },
     );
 
     new AiAssistantPanel(panel, extensionUri);
@@ -73,63 +73,82 @@ export class AiAssistantPanel {
     AiAssistantPanel.currentPanel = undefined;
     this._panel.dispose();
     while (this._disposables.length) {
-      const x = this._disposables.pop();
-      if (x) {
-        x.dispose();
-      }
+      const disposable = this._disposables.pop();
+      disposable?.dispose();
     }
   }
 
   private _initializeConversation(): void {
     const graphStore = Registry.has(GraphStore) ? Registry.get(GraphStore) : undefined;
     if (!graphStore) {
-      this._updateWebview([{ role: 'assistant', content: 'GraphStore is not initialized. Please analyze the project first.' }]);
+      this._updateWebview([
+        { role: 'assistant', content: 'GraphStore is not initialized. Please analyze the project first.' },
+      ]);
       return;
     }
 
     const systemContext = ContextBuilder.buildContext(graphStore);
-    
-    // Set the system prompt with context
+
     this._messages.push({
       role: 'system',
-      content: `You are DevXray, an expert AI coding assistant. You have deep knowledge of the user's project structure based on the following context.\n\n${systemContext}\n\nAnswer the user's questions clearly and concisely. Format code blocks properly.`
+      content: `You are DevXray, an expert AI coding assistant. You have deep knowledge of the user's project structure based on the following context.\n\n${systemContext}\n\nAnswer the user's questions clearly and concisely. Format code blocks properly.`,
     });
 
-    // Send initial greeting
-    const greeting: ChatMessage = { role: 'assistant', content: "Hello! I'm DevXray AI. I've analyzed your project's architecture. What would you like to know?" };
-    this._messages.push(greeting);
+    this._messages.push({
+      role: 'assistant',
+      content: "Hello! I'm DevXray AI. I've analyzed your project's architecture. What would you like to know?",
+    });
     this._updateWebview();
   }
 
   private async _handleUserMessage(text: string): Promise<void> {
-    if (!text.trim()) return;
+    if (!text.trim()) {
+      return;
+    }
 
-    // Add user message
     this._messages.push({ role: 'user', content: text });
-    this._updateWebview(undefined, true); // Show loading state
+    this._updateWebview(undefined, true);
+
+    const graphStore = Registry.has(GraphStore) ? Registry.get(GraphStore) : undefined;
+    if (graphStore && this._messages[0]?.role === 'system') {
+      const focusedContext = ContextBuilder.buildContext(graphStore, { query: text });
+      this._messages[0] = {
+        role: 'system',
+        content: `You are DevXray, an expert AI coding assistant. You have deep knowledge of the user's project structure based on the following context.\n\n${focusedContext}\n\nAnswer the user's questions clearly and concisely. Format code blocks properly.`,
+      };
+    }
 
     try {
       const response = await LlmService.generateResponse(this._messages);
       this._messages.push({ role: 'assistant', content: response });
-    } catch (error: any) {
-      Logger.error('AiAssistant', `Failed to generate response: ${error.message}`);
-      this._messages.push({ role: 'assistant', content: `**Error:** ${error.message}` });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      Logger.error('AiAssistant', `Failed to generate response: ${message}`);
+      this._messages.push({ role: 'assistant', content: `**Error:** ${message}` });
     }
 
     this._updateWebview();
   }
 
   private _updateWebview(overrideMessages?: ChatMessage[], isLoading = false): void {
-    const messagesToRender = overrideMessages ?? this._messages.filter(m => m.role !== 'system');
-    void this._panel.webview.postMessage({ command: 'renderMessages', messages: messagesToRender, isLoading });
+    const messagesToRender = overrideMessages ?? this._messages.filter((m) => m.role !== 'system');
+    void this._panel.webview.postMessage({
+      command: 'renderMessages',
+      messages: messagesToRender,
+      isLoading,
+    });
   }
 
-  private _getHtmlForWebview(): string {
-    return `<!DOCTYPE html>
+  private _getHtmlForWebview(webview: vscode.Webview): string {
+    const nonce = createNonce();
+    const csp = buildWebviewCsp(webview.cspSource, nonce);
+
+    return /* html */ `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="${csp}">
   <title>DevXray AI</title>
   <style>
     body {
@@ -208,18 +227,27 @@ export class AiAssistantPanel {
     <textarea id="message-input" rows="3" placeholder="Ask about your codebase... (Press Enter to send, Shift+Enter for new line)"></textarea>
   </div>
 
-  <script>
+  <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
     const chatContainer = document.getElementById('chat-container');
     const messageInput = document.getElementById('message-input');
 
-    // Simple markdown renderer for code blocks and bold text
+    function escapeHtml(text) {
+      return String(text)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    // Escape first so untrusted LLM or user output can never inject HTML/scripts.
     function renderMarkdown(text) {
-      let html = text.replace(/\\*\\*(.*?)\\*\\*/g, '<strong>$1</strong>');
-      html = html.replace(/\\n/g, '<br/>');
-      // Very basic code block handling
-      html = html.replace(/\\x60\\x60\\x60[\\s\\S]*?\\n([\\s\\S]*?)\\x60\\x60\\x60/g, '<pre><code>$1</code></pre>');
+      let html = escapeHtml(text);
+      html = html.replace(/\\x60\\x60\\x60[\\w-]*\\n([\\s\\S]*?)\\x60\\x60\\x60/g, '<pre><code>$1</code></pre>');
       html = html.replace(/\\x60([^\\x60]+)\\x60/g, '<code>$1</code>');
+      html = html.replace(/\\*\\*([\\s\\S]*?)\\*\\*/g, '<strong>$1</strong>');
+      html = html.replace(/\\n/g, '<br/>');
       return html;
     }
 
@@ -229,7 +257,7 @@ export class AiAssistantPanel {
         chatContainer.innerHTML = '';
         message.messages.forEach(msg => {
           const div = document.createElement('div');
-          div.className = 'message ' + msg.role;
+          div.className = 'message ' + (msg.role === 'user' ? 'user' : 'assistant');
           div.innerHTML = renderMarkdown(msg.content);
           chatContainer.appendChild(div);
         });

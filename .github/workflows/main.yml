@@ -29,7 +29,10 @@ jobs:
     - name: Compile and Lint
       run: npm run pretest
 
-    - name: Run Tests
+    - name: Run Unit Tests
+      run: npm run test:unit
+
+    - name: Run Integration Tests
       # Headless display setup for VS Code tests on Linux
       run: |
         if [ "$RUNNER_OS" == "Linux" ]; then

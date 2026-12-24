@@ -8,6 +8,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { AnalysisResult, ok, err } from '../../core/types/AnalysisResult';
 import { CodeScopeError } from '../../core/errors/CodeScopeError';
+import { compileGlob, matchesAnyGlob } from '../../core/globMatch';
 
 export interface ScannerOptions {
   /** Glob-like patterns or directory names to exclude */
@@ -146,26 +147,10 @@ export class ProjectScanner {
       return [];
     }
 
-    return patterns.map((pat) => {
-      // Normalize slashes
-      const cleaned = pat.replace(/\\/g, '/');
-      // Convert basic glob wildcards (* and **) to regex
-      const regexStr = cleaned
-        .replace(/[.+^${}()|[\]]/g, '\\$&') // escape regex specials
-        .replace(/\*\*/g, '.*')
-        .replace(/\*/g, '[^/]*')
-        .replace(/\?/g, '.');
-      return new RegExp(regexStr);
-    });
+    return patterns.map((pat) => compileGlob(pat));
   }
 
   private static _isExcluded(relativePath: string, matchers: RegExp[]): boolean {
-    const normalized = relativePath.replace(/\\/g, '/');
-    for (const matcher of matchers) {
-      if (matcher.test(normalized)) {
-        return true;
-      }
-    }
-    return false;
+    return matchesAnyGlob(relativePath, matchers);
   }
 }

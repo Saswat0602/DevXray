@@ -12,6 +12,7 @@ import * as os from 'os';
 import { ProjectScanner } from '../analyzer/codebase/projectScanner';
 import { FileIndexer } from '../analyzer/codebase/fileIndexer';
 import { DependencyGraphBuilder } from '../analyzer/codebase/dependencyGraph';
+import { compileGlob, matchesAnyGlob } from '../core/globMatch';
 
 async function runTests(): Promise<void> {
   console.log('🧪 Starting DevXray Phase 2 Unit Tests...\n');
@@ -123,6 +124,66 @@ export class UserController {
     );
 
     console.log('  ✔ DependencyGraphBuilder resolved cross-file imports, external packages, and call edges');
+
+    // ── 4. Test Glob Matcher ──
+    console.log('▶ Test 4: Glob Matcher');
+    const entryMatchers = [compileGlob('**/index.ts'), compileGlob('src/*.ts')];
+    assert.strictEqual(matchesAnyGlob('index.ts', entryMatchers), true, 'Should match root index.ts');
+    assert.strictEqual(matchesAnyGlob('src/sub/index.ts', entryMatchers), true, 'Should match nested index.ts');
+    assert.strictEqual(matchesAnyGlob('src/app.ts', entryMatchers), true, 'Should match src/*.ts');
+    assert.strictEqual(matchesAnyGlob('src/nested/app.ts', entryMatchers), false, 'Single star should not cross /');
+    console.log('  ✔ Glob matcher handled recursive and single-segment wildcards accurately');
+
+    // ── 5. Test Method ID Scoping, Exports, require(), and Path Aliases ──
+    console.log('▶ Test 5: Method IDs, Default Exports, require(), and Aliases');
+    const modelsFile = path.join(tmpDir, 'models.ts');
+    const consumerFile = path.join(tmpDir, 'consumer.ts');
+
+    await fs.promises.writeFile(
+      modelsFile,
+      `
+export default class RepoA {
+  save(): void {}
+}
+export class RepoB {
+  save(): void {}
+}
+`,
+    );
+
+    await fs.promises.writeFile(
+      consumerFile,
+      `
+import RepoA from '@/models';
+const fs = require('fs');
+export const instance = new RepoA();
+void fs;
+`,
+    );
+
+    const modelsIndex = await FileIndexer.indexFile(modelsFile);
+    const consumerIndex = await FileIndexer.indexFile(consumerFile);
+    assert.strictEqual(modelsIndex.ok, true);
+    assert.strictEqual(consumerIndex.ok, true);
+    if (!modelsIndex.ok || !consumerIndex.ok) return;
+
+    const saveEntities = modelsIndex.data.entities.filter((e) => e.name === 'save');
+    assert.strictEqual(saveEntities.length, 2, 'Should emit distinct entities for each class save() method');
+    assert.notStrictEqual(saveEntities[0].id, saveEntities[1].id, 'Method IDs must not collide across classes');
+    assert.strictEqual(modelsIndex.data.defaultExportName, 'RepoA', 'Should capture default export name');
+    assert.ok(consumerIndex.data.imports.some((i) => i.moduleSpecifier === 'fs'), 'Should index require() import');
+
+    const aliasGraphRes = DependencyGraphBuilder.build([modelsIndex.data, consumerIndex.data]);
+    assert.strictEqual(aliasGraphRes.ok, true);
+    if (!aliasGraphRes.ok) return;
+    assert.ok(
+      aliasGraphRes.data.edges.some(
+        (e) => e.from === consumerIndex.data.fileEntity.id && e.to === modelsIndex.data.fileEntity.id,
+      ),
+      'Should resolve @/models alias to local models.ts file',
+    );
+    assert.ok(aliasGraphRes.data.entities.has('pkg::fs'), 'Should keep require() package entity');
+    console.log('  ✔ Method IDs, default exports, require(), and @/ alias resolution passed');
 
     console.log('\n🎉 ALL UNIT TESTS PASSED SUCCESSFULLY!\n');
   } finally {

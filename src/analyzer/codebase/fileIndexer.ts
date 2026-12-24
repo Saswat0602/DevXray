@@ -58,11 +58,13 @@ export class FileIndexer {
       const imports: ImportRecord[] = [];
       const calls: CallRecord[] = [];
       const heritage: HeritageRecord[] = [];
-      
+      let defaultExportName: string | undefined;
+
       const perfIssues = PerformanceAnalyzer.analyze(sourceFile);
 
-      // Stack to track current function/method scope for call attribution
+      // Stacks track current scope ID and enclosing class name to prevent method ID collisions.
       const scopeStack: string[] = [fileEntity.id];
+      const classStack: string[] = [];
 
       const visit = (node: ts.Node): void => {
         // ── 1. Import Declarations ──────────────────────────────────────────
@@ -72,46 +74,29 @@ export class FileIndexer {
             : '';
 
           if (moduleSpecifier) {
-            const specifiers: ImportSpecifierInfo[] = [];
-            const importClause = node.importClause;
+            const specifiers = this._extractImportSpecifiers(node.importClause);
+            const { line } = sourceFile.getLineAndCharacterOfPosition(node.getStart());
+            imports.push({ moduleSpecifier, specifiers, line: line + 1 });
+          }
+        }
 
-            if (importClause) {
-              // Default import: import foo from 'bar'
-              if (importClause.name) {
-                specifiers.push({
-                  importedName: 'default',
-                  localName: importClause.name.text,
-                  isDefault: true,
-                });
-              }
-
-              if (importClause.namedBindings) {
-                // Namespace import: import * as foo from 'bar'
-                if (ts.isNamespaceImport(importClause.namedBindings)) {
-                  specifiers.push({
-                    importedName: '*',
-                    localName: importClause.namedBindings.name.text,
-                    isNamespace: true,
-                  });
-                }
-                // Named imports: import { a, b as c } from 'bar'
-                else if (ts.isNamedImports(importClause.namedBindings)) {
-                  for (const element of importClause.namedBindings.elements) {
-                    specifiers.push({
-                      importedName: element.propertyName?.text ?? element.name.text,
-                      localName: element.name.text,
-                    });
-                  }
-                }
-              }
-            }
-
+        // ── 1b. Re-export Declarations (export { a } from './x' / export * from './x')
+        else if (ts.isExportDeclaration(node)) {
+          if (node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+            const specifiers = this._extractExportSpecifiers(node.exportClause);
             const { line } = sourceFile.getLineAndCharacterOfPosition(node.getStart());
             imports.push({
-              moduleSpecifier,
+              moduleSpecifier: node.moduleSpecifier.text,
               specifiers,
               line: line + 1,
             });
+          }
+        }
+
+        // ── 1c. Export Assignment (export default foo) ──────────────────────
+        else if (ts.isExportAssignment(node) && !node.isExportEquals) {
+          if (ts.isIdentifier(node.expression)) {
+            defaultExportName = node.expression.text;
           }
         }
 
@@ -119,6 +104,9 @@ export class FileIndexer {
         else if (ts.isFunctionDeclaration(node)) {
           const fnName = node.name?.text ?? 'anonymous';
           const isExported = this._hasExportModifier(node);
+          if (this._hasDefaultModifier(node) && node.name) {
+            defaultExportName = fnName;
+          }
           const { startLine, endLine } = this._getLineRange(sourceFile, node);
 
           const fnEntity: CodeEntity = {
@@ -184,6 +172,9 @@ export class FileIndexer {
         else if (ts.isClassDeclaration(node)) {
           const className = node.name?.text ?? 'AnonymousClass';
           const isExported = this._hasExportModifier(node);
+          if (this._hasDefaultModifier(node) && node.name) {
+            defaultExportName = className;
+          }
           const { startLine, endLine } = this._getLineRange(sourceFile, node);
 
           const classEntity: CodeEntity = {
@@ -215,21 +206,25 @@ export class FileIndexer {
           }
 
           scopeStack.push(classEntity.id);
+          classStack.push(className);
           ts.forEachChild(node, visit);
+          classStack.pop();
           scopeStack.pop();
           return;
         }
 
         // ── 5. Class Methods ────────────────────────────────────────────────
         else if (ts.isMethodDeclaration(node) || ts.isConstructorDeclaration(node)) {
-          const methodName = ts.isConstructorDeclaration(node)
+          const rawMethodName = ts.isConstructorDeclaration(node)
             ? 'constructor'
             : node.name.getText(sourceFile);
+          const ownerClass = classStack[classStack.length - 1];
+          const qualifiedName = ownerClass ? `${ownerClass}.${rawMethodName}` : rawMethodName;
 
           const { startLine, endLine } = this._getLineRange(sourceFile, node);
           const methodEntity: CodeEntity = {
-            id: makeEntityId(filePath, 'function', methodName),
-            name: methodName,
+            id: makeEntityId(filePath, 'function', qualifiedName),
+            name: rawMethodName,
             kind: 'function',
             filePath,
             startLine,
@@ -286,19 +281,26 @@ export class FileIndexer {
           });
         }
 
-        // ── 8. Call Expressions (and Dynamic Imports) ───────────────────────
+        // ── 8. Call Expressions (Dynamic Imports & CommonJS require) ────────
         else if (ts.isCallExpression(node)) {
-          // Dynamic Import: import('module')
-          if (node.expression.kind === ts.SyntaxKind.ImportKeyword && node.arguments.length > 0) {
-            const arg = node.arguments[0];
-            if (ts.isStringLiteral(arg)) {
-              const { line } = sourceFile.getLineAndCharacterOfPosition(node.getStart());
-              imports.push({
-                moduleSpecifier: arg.text,
-                specifiers: [{ importedName: '*', localName: '*', isNamespace: true }],
-                line: line + 1,
-              });
-            }
+          const isDynamicImport =
+            node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+            node.arguments.length > 0 &&
+            ts.isStringLiteral(node.arguments[0]);
+          const isRequireCall =
+            ts.isIdentifier(node.expression) &&
+            node.expression.text === 'require' &&
+            node.arguments.length === 1 &&
+            ts.isStringLiteral(node.arguments[0]);
+
+          if (isDynamicImport || isRequireCall) {
+            const arg = node.arguments[0] as ts.StringLiteral;
+            const { line } = sourceFile.getLineAndCharacterOfPosition(node.getStart());
+            imports.push({
+              moduleSpecifier: arg.text,
+              specifiers: [{ importedName: '*', localName: '*', isNamespace: true }],
+              line: line + 1,
+            });
           } else {
             let calleeName = '';
             if (ts.isIdentifier(node.expression)) {
@@ -331,6 +333,7 @@ export class FileIndexer {
         calls,
         heritage,
         performanceIssueCount: perfIssues.length,
+        defaultExportName,
       });
     } catch (parseError) {
       return err(CodeScopeError.from(parseError, 'PARSE_ERROR'));
@@ -361,15 +364,71 @@ export class FileIndexer {
     return ok(results);
   }
 
-  private static _hasExportModifier(node: ts.Node): boolean {
+  private static _extractImportSpecifiers(
+    importClause: ts.ImportClause | undefined,
+  ): ImportSpecifierInfo[] {
+    if (!importClause) {
+      return [];
+    }
+
+    const specifiers: ImportSpecifierInfo[] = [];
+    if (importClause.name) {
+      specifiers.push({
+        importedName: 'default',
+        localName: importClause.name.text,
+        isDefault: true,
+      });
+    }
+
+    if (importClause.namedBindings) {
+      if (ts.isNamespaceImport(importClause.namedBindings)) {
+        specifiers.push({
+          importedName: '*',
+          localName: importClause.namedBindings.name.text,
+          isNamespace: true,
+        });
+      } else if (ts.isNamedImports(importClause.namedBindings)) {
+        for (const element of importClause.namedBindings.elements) {
+          specifiers.push({
+            importedName: element.propertyName?.text ?? element.name.text,
+            localName: element.name.text,
+          });
+        }
+      }
+    }
+
+    return specifiers;
+  }
+
+  private static _extractExportSpecifiers(
+    exportClause: ts.NamedExportBindings | undefined,
+  ): ImportSpecifierInfo[] {
+    if (!exportClause) {
+      return [{ importedName: '*', localName: '*', isNamespace: true }];
+    }
+    if (ts.isNamespaceExport(exportClause)) {
+      return [{ importedName: '*', localName: exportClause.name.text, isNamespace: true }];
+    }
+    return exportClause.elements.map((element) => ({
+      importedName: element.propertyName?.text ?? element.name.text,
+      localName: element.name.text,
+    }));
+  }
+
+  private static _hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
     if (!ts.canHaveModifiers(node)) {
       return false;
     }
     const modifiers = ts.getModifiers(node);
-    if (!modifiers) {
-      return false;
-    }
-    return modifiers.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    return modifiers ? modifiers.some((m) => m.kind === kind) : false;
+  }
+
+  private static _hasExportModifier(node: ts.Node): boolean {
+    return this._hasModifier(node, ts.SyntaxKind.ExportKeyword);
+  }
+
+  private static _hasDefaultModifier(node: ts.Node): boolean {
+    return this._hasModifier(node, ts.SyntaxKind.DefaultKeyword);
   }
 
   private static _getLineRange(

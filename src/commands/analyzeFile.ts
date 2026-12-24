@@ -4,8 +4,13 @@
 // Analyzes the currently active file (or a file path passed as argument).
 // ─────────────────────────────────────────────────────────────────────────────
 
+import * as path from 'path';
 import * as vscode from 'vscode';
 import { Logger } from '../core/logger';
+import { Registry } from '../core/registry';
+import { GraphStore } from '../core/graphStore';
+import { FileIndexer } from '../analyzer/codebase/fileIndexer';
+import { PerformanceDiagnostics } from '../providers/PerformanceDiagnostics';
 import { CodeScopeError } from '../core/errors/CodeScopeError';
 
 /**
@@ -18,8 +23,7 @@ export function registerAnalyzeFileCommand(
 
   return vscode.commands.registerCommand(
     'devxray.analyzeFile',
-    (filePath?: string) => {
-      // Resolve the target file path
+    async (filePath?: string) => {
       const targetPath = filePath ?? vscode.window.activeTextEditor?.document.uri.fsPath;
 
       if (!targetPath) {
@@ -33,8 +37,21 @@ export function registerAnalyzeFileCommand(
       Logger.info('analyzeFile', 'Command invoked', { targetPath });
 
       try {
+        const indexResult = await FileIndexer.indexFile(targetPath);
+        if (!indexResult.ok) {
+          throw indexResult.error;
+        }
+
+        const graphStore = Registry.has(GraphStore) ? Registry.get(GraphStore) : undefined;
+        graphStore?.updateFile(indexResult.data);
+
+        const document = await vscode.workspace.openTextDocument(vscode.Uri.file(targetPath));
+        const perfIssues = PerformanceDiagnostics.analyzeDocument(document);
+
+        const entityCount = indexResult.data.entities.length;
+        const issueCount = perfIssues.length;
         void vscode.window.showInformationMessage(
-          `DevXray: Active file — ${targetPath}`,
+          `DevXray: Analyzed ${path.basename(targetPath)} — ${entityCount} entities, ${issueCount} performance issue${issueCount === 1 ? '' : 's'}.`,
         );
       } catch (e) {
         const error = CodeScopeError.from(e, 'SCAN_FAILED');

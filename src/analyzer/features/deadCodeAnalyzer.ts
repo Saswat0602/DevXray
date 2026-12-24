@@ -6,6 +6,7 @@
 import * as vscode from 'vscode';
 import { GraphStore } from '../../core/graphStore';
 import { CodeEntity } from '../../core/types/CodeEntity';
+import { compileGlob, matchesAnyGlob } from '../../core/globMatch';
 
 export class DeadCodeAnalyzer {
   public static analyze(graphStore: GraphStore): CodeEntity[] {
@@ -16,6 +17,7 @@ export class DeadCodeAnalyzer {
 
     const config = vscode.workspace.getConfiguration('devxray');
     const entryPoints = config.get<string[]>('entryPoints', []);
+    const entryPointMatchers = entryPoints.map((pattern) => compileGlob(pattern));
     const ignoredIds = new Set(config.get<string[]>('ignoredDeadCode', []));
 
     const deadEntities: CodeEntity[] = [];
@@ -26,12 +28,7 @@ export class DeadCodeAnalyzer {
       }
 
       // 1. Is this file an entry point?
-      const isEntryPoint = entryPoints.some(pattern => {
-        const cleanPattern = pattern.replace(/\*/g, '');
-        return entity.filePath.includes(cleanPattern);
-      });
-
-      if (isEntryPoint) {
+      if (matchesAnyGlob(entity.filePath, entryPointMatchers)) {
         continue;
       }
 
